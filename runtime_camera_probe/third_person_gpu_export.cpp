@@ -54,6 +54,8 @@ typedef UnityRenderEvent (*pfnBigSoupProcessLocalDesktops)();
 typedef UnityRenderEvent (*pfnBigSoupProcessPeerDesktops)();
 typedef ID3D11Texture2D* (*pfnBigSoupGetNativeDesktopTexturePointer)(int index);
 typedef int (*pfnBigSoupGetNumberOfIncomingVideoStreams)();
+typedef void (*pfnBigSoupGetStreamingDesktopSize)(int* outWidth, int* outHeight);
+typedef void (*pfnBigGetDesktopResolution)(int index, int* outWidth, int* outHeight);
 
 typedef UnityRenderEvent (*pfnBigMediaRenderNextFrameFunc)();
 typedef void* (*pfnBigMediaGetVideoTextureId)(int playerId, int eyeIndex);
@@ -62,14 +64,20 @@ typedef int (*pfnBigMediaGetVideoTextureHeight)(int playerId);
 
 pfnBigSoupGetNativeDesktopTexturePointer g_pfnGetNativeDesktop = nullptr;
 pfnBigSoupGetNumberOfIncomingVideoStreams g_pfnGetIncomingStreamCount = nullptr;
+pfnBigSoupGetStreamingDesktopSize g_pfnGetStreamingDesktopSize = nullptr;
+pfnBigGetDesktopResolution g_origBigGetDesktopResolution = nullptr;
+uint8_t* g_pTrampBigGetDesktopRes = nullptr;
+bool g_desktopResHookInstalled = false;
 UnityRenderEvent g_originalProcessLocalDesktops = nullptr;
 UnityRenderEvent g_originalProcessPeerDesktops = nullptr;
 uint8_t* g_pTrampolineLocal = nullptr;
 uint8_t* g_pTrampolinePeer = nullptr;
 uint8_t* g_pTrampCaptureMid = nullptr;
+uint8_t* g_pTrampStreamResizeMid = nullptr;
 bool g_localHookInstalled = false;
 bool g_peerHookInstalled = false;
 bool g_captureHookInstalled = false;
+bool g_streamResizeHookInstalled = false;
 
 pfnBigMediaGetVideoTextureId g_pfnMediaGetTexId = nullptr;
 pfnBigMediaGetVideoTextureWidth g_pfnMediaGetWidth = nullptr;
@@ -130,6 +138,12 @@ bool g_peerCsInit = false;
 uintptr_t* g_ppDesktopManager = nullptr;
 uint32_t g_peerVecBeginOff = 0;
 uint32_t g_peerVecEndOff = 0;
+uint32_t g_soupConstraintOff = 0x213F8u;
+uint32_t g_soupReinitFlagOff = 0x215A2u;
+bool g_overrideStreamSize = false;
+uint32_t g_targetStreamW = 0;
+uint32_t g_targetStreamH = 0;
+ULONGLONG g_lastStreamReinitMs = 0;
 
 HANDLE g_peerMapping = nullptr;
 bigscreen_peer_movie::State* g_peerState = nullptr;
@@ -1125,7 +1139,7 @@ bool EnsureBlitStaging(RouteBlitContext& ctx, ID3D11Device* pDevice, uint32_t w,
 
 bool BlitSharedVideoToTex(RouteBlitContext& ctx, ID3D11Device* pDevice, ID3D11DeviceContext* pContext,
                           ID3D11Texture2D* pDstTex, const D3D11_TEXTURE2D_DESC& dstDesc,
-                          ID3D11Texture2D* pSharedTex) {
+                          ID3D11Texture2D* pSharedTex, bool doFlush) {
     if (!pDevice || !pContext || !pDstTex || !pSharedTex) return false;
 
     D3D11_TEXTURE2D_DESC vidDesc{};
@@ -1183,7 +1197,9 @@ bool BlitSharedVideoToTex(RouteBlitContext& ctx, ID3D11Device* pDevice, ID3D11De
     } else {
         pContext->CopySubresourceRegion(pDstTex, 0, 0, 0, 0, ctx.stagingTex, 0, nullptr);
     }
-    pContext->Flush();
+    if (doFlush) {
+        pContext->Flush();
+    }
 
     saved.Restore(pContext);
     return true;
@@ -1241,7 +1257,7 @@ bool RouteIntoTargetTexture(RouteBlitContext& ctx, ID3D11Device* pDevice, ID3D11
             if (updateDiag && g_projectedState) {
                 g_projectedState->diagVidFmt = static_cast<uint32_t>(vidDesc.Format);
             }
-            if (BlitSharedVideoToTex(ctx, pDevice, pContext, pDstTex, dstDesc, ctx.sharedTex)) {
+            if (BlitSharedVideoToTex(ctx, pDevice, pContext, pDstTex, dstDesc, ctx.sharedTex, updateDiag)) {
                 if (g_projectedState) {
                     if (updateDiag) ++g_projectedState->diagCopiedCount;
                     else ++g_projectedState->diagCapCopiedCount;
@@ -1281,7 +1297,7 @@ bool RouteIntoTargetTexture(RouteBlitContext& ctx, ID3D11Device* pDevice, ID3D11
                             pContext->UpdateSubresource(ctx.cpuFallbackTex, 0, nullptr, pixels, hdr->stride, 0);
                             ctx.cpuFallbackSeq = hdr->sequence;
                         }
-                        if (BlitSharedVideoToTex(ctx, pDevice, pContext, pDstTex, dstDesc, ctx.cpuFallbackTex)) {
+                        if (BlitSharedVideoToTex(ctx, pDevice, pContext, pDstTex, dstDesc, ctx.cpuFallbackTex, updateDiag)) {
                             if (g_projectedState) {
                                 if (updateDiag) ++g_projectedState->diagCopiedCount;
                                 else ++g_projectedState->diagCapCopiedCount;
@@ -1326,6 +1342,8 @@ ID3D11Texture2D* ResolveDesktopTexture2D(void* nativePtr) {
     return tex;
 }
 
+void SyncBigSoupStreamResolution(const bigscreen_projected_video::State& st);
+
 void RouteDesktopTextureImpl() {
     const auto* pState = GetProjectedVideoState();
     if (!pState) {
@@ -1337,6 +1355,7 @@ void RouteDesktopTextureImpl() {
     }
 
     const auto state = *pState;
+    SyncBigSoupStreamResolution(state);
     if (!state.active && !state.privacyMode) {
         ReleaseBlitShared(g_unityBlitCtx);
         return;
@@ -1383,6 +1402,91 @@ void RouteDesktopTexture() {
     }
 }
 
+void ComputeDesiredProjectedStreamSize(const bigscreen_projected_video::State& st,
+                                       uint32_t maxConstraintH,
+                                       uint32_t& outW,
+                                       uint32_t& outH) {
+    outW = 0;
+    outH = 0;
+    if (!st.active || st.width < 64 || st.height < 64) return;
+
+    float aspect = static_cast<float>(st.width) / static_cast<float>(st.height);
+    if (st.aspectOverride > 0.1f && st.aspectOverride < 20.0f) {
+        aspect = st.aspectOverride;
+    }
+    if (aspect < 0.25f) aspect = 0.25f;
+    if (aspect > 8.0f) aspect = 8.0f;
+
+    const uint32_t capH = (maxConstraintH >= 240u && maxConstraintH <= 1440u) ? maxConstraintH : 1080u;
+    const uint32_t capW = (capH <= 480u) ? 896u : ((capH <= 720u) ? 1280u : 1920u);
+
+    float targetW = static_cast<float>(st.width);
+    float targetH = static_cast<float>(st.height);
+    if (st.aspectOverride > 0.1f && st.aspectOverride < 20.0f) {
+        targetH = static_cast<float>(st.height);
+        targetW = targetH * aspect;
+    }
+
+    if (targetW > static_cast<float>(capW)) {
+        targetW = static_cast<float>(capW);
+        targetH = targetW / aspect;
+    }
+    if (targetH > static_cast<float>(capH)) {
+        targetH = static_cast<float>(capH);
+        targetW = targetH * aspect;
+    }
+
+    // Match BigSoup's 32-pixel alignment requirement for hardware encoders while keeping aspect accurate
+    uint32_t alignedW = (static_cast<uint32_t>(targetW + 16.0f)) & ~31u;
+    uint32_t alignedH = (static_cast<uint32_t>(targetH + 16.0f)) & ~31u;
+    if (alignedW < 128u) alignedW = 128u;
+    if (alignedH < 128u) alignedH = 128u;
+    if (alignedW > capW) alignedW = capW & ~31u;
+    if (alignedH > (capH + 31u)) alignedH = (capH + 31u) & ~31u;
+
+    outW = (std::max)(128u, alignedW);
+    outH = (std::max)(128u, alignedH);
+}
+
+void SyncBigSoupStreamResolution(const bigscreen_projected_video::State& st) {
+    if (!g_streamResizeHookInstalled || !g_pfnGetStreamingDesktopSize || !g_ppDesktopManager || !g_soupReinitFlagOff) {
+        return;
+    }
+    uint8_t* pMgr = reinterpret_cast<uint8_t*>(*g_ppDesktopManager);
+    if (!pMgr) return;
+
+    int curW = 0, curH = 0;
+    g_pfnGetStreamingDesktopSize(&curW, &curH);
+    if (curW <= 0 || curH <= 0) return;
+
+    volatile char* pReinitFlag = reinterpret_cast<volatile char*>(pMgr + g_soupReinitFlagOff);
+    const ULONGLONG now = GetTickCount64();
+
+    if (st.active && st.width >= 64 && st.height >= 64) {
+        const uint32_t constraintH = g_soupConstraintOff
+            ? *reinterpret_cast<const uint32_t*>(pMgr + g_soupConstraintOff)
+            : 1080u;
+        uint32_t wantW = 0, wantH = 0;
+        ComputeDesiredProjectedStreamSize(st, constraintH, wantW, wantH);
+        if (wantW >= 128u && wantH >= 128u) {
+            g_targetStreamW = wantW;
+            g_targetStreamH = wantH;
+            g_overrideStreamSize = true;
+            if ((curW != static_cast<int>(wantW) || curH != static_cast<int>(wantH)) &&
+                *pReinitFlag == 0 && (now - g_lastStreamReinitMs >= 400)) {
+                g_lastStreamReinitMs = now;
+                InterlockedExchange8(pReinitFlag, 1);
+            }
+        }
+    } else if (g_overrideStreamSize) {
+        g_overrideStreamSize = false;
+        g_targetStreamW = 0;
+        g_targetStreamH = 0;
+        g_lastStreamReinitMs = now;
+        InterlockedExchange8(pReinitFlag, 1);
+    }
+}
+
 void OnDesktopCaptureHookImpl(void* captureThis) {
     if (!captureThis) return;
     const auto* pState = GetProjectedVideoState();
@@ -1391,6 +1495,7 @@ void OnDesktopCaptureHookImpl(void* captureThis) {
         ++g_projectedState->diagCapHookCalls;
     }
     const auto state = *pState;
+    SyncBigSoupStreamResolution(state);
     if (!state.active && !state.privacyMode) {
         ReleaseBlitShared(g_capBlitCtx);
         return;
@@ -1509,6 +1614,153 @@ void ResolveBigSoupPeerOffsets(HMODULE hBigSoup) {
             g_peerVecBeginOff = *reinterpret_cast<const uint32_t*>(fn + i + 10);
         }
     }
+
+    auto fnSetConstraint = GetProcAddress(hBigSoup, "BigSoupSetDesktopStreamingConstraint");
+    if (fnSetConstraint) {
+        const uint8_t* cf = reinterpret_cast<const uint8_t*>(fnSetConstraint);
+        for (int i = 0; i < 80; ++i) {
+            if (cf[i] == 0x89 && cf[i + 1] == 0x98) {
+                const uint32_t off = *reinterpret_cast<const uint32_t*>(cf + i + 2);
+                if (off >= 0x10000u && off < 0x100000u) g_soupConstraintOff = off;
+            }
+            if (cf[i] == 0x86 && cf[i + 1] == 0x82) {
+                const uint32_t off = *reinterpret_cast<const uint32_t*>(cf + i + 2);
+                if (off >= 0x10000u && off < 0x100000u) g_soupReinitFlagOff = off;
+            }
+        }
+    }
+}
+
+void OnBigSoupStreamResizeImpl(void* ppCapMgr) {
+    if (!ppCapMgr || !g_overrideStreamSize || g_targetStreamW < 128u || g_targetStreamH < 128u) return;
+    uint8_t* pCapMgr = *reinterpret_cast<uint8_t* const*>(ppCapMgr);
+    if (!pCapMgr) return;
+    uint8_t** pMonitors = *reinterpret_cast<uint8_t** const*>(pCapMgr + 0x40);
+    if (!pMonitors) return;
+    uint8_t* pMon = pMonitors[0];
+    if (!pMon) return;
+    *reinterpret_cast<uint32_t*>(pMon + 0x20) = g_targetStreamW;
+    *reinterpret_cast<uint32_t*>(pMon + 0x24) = g_targetStreamH;
+}
+
+void __stdcall OnBigSoupStreamResize(void* ppCapMgr) {
+    __try {
+        OnBigSoupStreamResizeImpl(ppCapMgr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+bool InstallStreamResizeMidHook(HMODULE hBigSoup) {
+    if (g_streamResizeHookInstalled) return true;
+    if (!hBigSoup) return false;
+
+    uint8_t* base = reinterpret_cast<uint8_t*>(hBigSoup);
+    // Expected 17 non-RIP-relative bytes right after BigSoup rounds streamW/streamH (+0x20/+0x24) to 32
+    const uint8_t expected[17] = {
+        0x49, 0x8B, 0x07,
+        0x48, 0x8B, 0x40, 0x40,
+        0x48, 0x8B, 0x08,
+        0x44, 0x8B, 0x41, 0x24,
+        0x8B, 0x51, 0x20
+    };
+
+    uint8_t* pTarget = nullptr;
+    uint8_t* cand = base + 0x87E8Eu;
+    if (cand[0] == 0xFF && cand[1] == 0x25) {
+        return true;
+    }
+    if (std::memcmp(cand, expected, sizeof(expected)) == 0) {
+        pTarget = cand;
+    }
+
+    if (!pTarget) {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE) {
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE) {
+                const auto* sec = IMAGE_FIRST_SECTION(nt);
+                for (WORD s = 0; s < nt->FileHeader.NumberOfSections && !pTarget; ++s) {
+                    if ((sec[s].Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
+                    const size_t secSize = (std::max)(sec[s].Misc.VirtualSize, sec[s].SizeOfRawData);
+                    if (secSize <= sizeof(expected)) continue;
+                    uint8_t* secStart = base + sec[s].VirtualAddress;
+                    for (size_t i = 0; i <= secSize - sizeof(expected); ++i) {
+                        if (std::memcmp(secStart + i, expected, sizeof(expected)) == 0) {
+                            pTarget = secStart + i;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!pTarget) return false;
+    if (pTarget[0] == 0xFF && pTarget[1] == 0x25) return true;
+
+    uint8_t* stub = static_cast<uint8_t*>(VirtualAlloc(nullptr, 256, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!stub) return false;
+
+    size_t k = 0;
+    stub[k++] = 0x9C; // pushfq
+    stub[k++] = 0x50; // push rax
+    stub[k++] = 0x51; // push rcx
+    stub[k++] = 0x52; // push rdx
+    stub[k++] = 0x41; stub[k++] = 0x50; // push r8
+    stub[k++] = 0x41; stub[k++] = 0x51; // push r9
+    stub[k++] = 0x41; stub[k++] = 0x52; // push r10
+    stub[k++] = 0x41; stub[k++] = 0x53; // push r11
+    stub[k++] = 0x55; // push rbp
+    stub[k++] = 0x48; stub[k++] = 0x89; stub[k++] = 0xE5; // mov rbp, rsp
+    stub[k++] = 0x48; stub[k++] = 0x83; stub[k++] = 0xE4; stub[k++] = 0xF0; // and rsp, -16
+    stub[k++] = 0x48; stub[k++] = 0x81; stub[k++] = 0xEC;
+    *reinterpret_cast<uint32_t*>(stub + k) = 0x80; k += 4;
+    for (uint8_t reg = 0; reg < 6; ++reg) {
+        stub[k++] = 0x0F; stub[k++] = 0x11;
+        stub[k++] = static_cast<uint8_t>(0x44 | (reg << 3));
+        stub[k++] = 0x24;
+        stub[k++] = static_cast<uint8_t>(0x20 + reg * 0x10);
+    }
+    stub[k++] = 0x4C; stub[k++] = 0x89; stub[k++] = 0xF9; // mov rcx, r15
+    stub[k++] = 0x48; stub[k++] = 0xB8;
+    *reinterpret_cast<uint64_t*>(stub + k) = reinterpret_cast<uint64_t>(OnBigSoupStreamResize); k += 8;
+    stub[k++] = 0xFF; stub[k++] = 0xD0; // call rax
+    for (int reg = 5; reg >= 0; --reg) {
+        stub[k++] = 0x0F; stub[k++] = 0x10;
+        stub[k++] = static_cast<uint8_t>(0x44 | (reg << 3));
+        stub[k++] = 0x24;
+        stub[k++] = static_cast<uint8_t>(0x20 + reg * 0x10);
+    }
+    stub[k++] = 0x48; stub[k++] = 0x89; stub[k++] = 0xEC; // mov rsp, rbp
+    stub[k++] = 0x5D; // pop rbp
+    stub[k++] = 0x41; stub[k++] = 0x5B; // pop r11
+    stub[k++] = 0x41; stub[k++] = 0x5A; // pop r10
+    stub[k++] = 0x41; stub[k++] = 0x59; // pop r9
+    stub[k++] = 0x41; stub[k++] = 0x58; // pop r8
+    stub[k++] = 0x5A; // pop rdx
+    stub[k++] = 0x59; // pop rcx
+    stub[k++] = 0x58; // pop rax
+    stub[k++] = 0x9D; // popfq
+
+    std::memcpy(stub + k, expected, sizeof(expected));
+    k += sizeof(expected);
+    stub[k++] = 0xFF; stub[k++] = 0x25;
+    *reinterpret_cast<uint32_t*>(stub + k) = 0; k += 4;
+    *reinterpret_cast<uint64_t*>(stub + k) = reinterpret_cast<uint64_t>(pTarget + sizeof(expected)); k += 8;
+    FlushInstructionCache(GetCurrentProcess(), stub, 256);
+
+    g_pTrampStreamResizeMid = stub;
+    DWORD oldProtect = 0;
+    if (!VirtualProtect(pTarget, sizeof(expected), PAGE_EXECUTE_READWRITE, &oldProtect)) {
+        return false;
+    }
+    pTarget[0] = 0xFF; pTarget[1] = 0x25;
+    *reinterpret_cast<uint32_t*>(pTarget + 2) = 0;
+    *reinterpret_cast<uint64_t*>(pTarget + 6) = reinterpret_cast<uint64_t>(stub);
+    pTarget[14] = 0x90; pTarget[15] = 0x90; pTarget[16] = 0x90;
+    DWORD tmp = 0;
+    VirtualProtect(pTarget, sizeof(expected), oldProtect, &tmp);
+    FlushInstructionCache(GetCurrentProcess(), pTarget, sizeof(expected));
+    return true;
 }
 
 void TryInstallMediaHook() {
@@ -1687,12 +1939,64 @@ bool InstallDesktopCaptureMidHook(HMODULE hBigSoup) {
     return true;
 }
 
+void Hooked_BigGetDesktopResolution(int index, int* outW, int* outH) {
+    if (g_origBigGetDesktopResolution) {
+        g_origBigGetDesktopResolution(index, outW, outH);
+    }
+    if (index != 0 || !outW || !outH || *outW <= 0 || *outH <= 0) return;
+    const auto* st = GetProjectedVideoState();
+    if (!st || !st->active || st->width < 64 || st->height < 64) return;
+    uint32_t wantW = 0, wantH = 0;
+    ComputeDesiredProjectedStreamSize(*st, static_cast<uint32_t>(*outH), wantW, wantH);
+    if (wantW >= 128u && wantH >= 128u) {
+        *outW = static_cast<int>(wantW);
+        *outH = static_cast<int>(wantH);
+    }
+}
+
+bool InstallNonRipCodeHook(uint8_t* pTarget, const uint8_t* prefix, size_t prefixLen,
+                           size_t stolenLen, void* hookFn, void** outOrigFn, uint8_t** outTramp) {
+    if (!pTarget || stolenLen < 14 || stolenLen > 32) return false;
+    if (pTarget[0] == 0xFF && pTarget[1] == 0x25) return true;
+    if (std::memcmp(pTarget, prefix, prefixLen) != 0) return false;
+
+    uint8_t* pTramp = static_cast<uint8_t*>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!pTramp) return false;
+
+    std::memcpy(pTramp, pTarget, stolenLen);
+    size_t k = stolenLen;
+    pTramp[k++] = 0xFF; pTramp[k++] = 0x25;
+    *reinterpret_cast<uint32_t*>(pTramp + k) = 0; k += 4;
+    *reinterpret_cast<uint64_t*>(pTramp + k) = reinterpret_cast<uint64_t>(pTarget + stolenLen); k += 8;
+    FlushInstructionCache(GetCurrentProcess(), pTramp, 64);
+
+    *outOrigFn = pTramp;
+    *outTramp = pTramp;
+
+    DWORD oldProtect = 0;
+    if (!VirtualProtect(pTarget, stolenLen, PAGE_EXECUTE_READWRITE, &oldProtect)) {
+        return false;
+    }
+    pTarget[0] = 0xFF; pTarget[1] = 0x25;
+    *reinterpret_cast<uint32_t*>(pTarget + 2) = 0;
+    *reinterpret_cast<uint64_t*>(pTarget + 6) = reinterpret_cast<uint64_t>(hookFn);
+    for (size_t i = 14; i < stolenLen; ++i) pTarget[i] = 0x90;
+    DWORD tmp = 0;
+    VirtualProtect(pTarget, stolenLen, oldProtect, &tmp);
+    FlushInstructionCache(GetCurrentProcess(), pTarget, stolenLen);
+    return true;
+}
+
 bool InstallHookInternal(HMODULE hBigSoup) {
     if (!hBigSoup) return false;
 
     if (!g_pfnGetNativeDesktop) {
         g_pfnGetNativeDesktop = reinterpret_cast<pfnBigSoupGetNativeDesktopTexturePointer>(
             GetProcAddress(hBigSoup, "BigSoupGetNativeDesktopTexturePointer"));
+    }
+    if (!g_pfnGetStreamingDesktopSize) {
+        g_pfnGetStreamingDesktopSize = reinterpret_cast<pfnBigSoupGetStreamingDesktopSize>(
+            GetProcAddress(hBigSoup, "BigSoupGetStreamingDesktopSize"));
     }
     ResolveBigSoupPeerOffsets(hBigSoup);
 
@@ -1724,6 +2028,23 @@ bool InstallHookInternal(HMODULE hBigSoup) {
 
     if (!g_captureHookInstalled) {
         g_captureHookInstalled = InstallDesktopCaptureMidHook(hBigSoup);
+    }
+    if (!g_streamResizeHookInstalled) {
+        g_streamResizeHookInstalled = InstallStreamResizeMidHook(hBigSoup);
+    }
+    if (!g_desktopResHookInstalled) {
+        uint8_t* pGetRes = reinterpret_cast<uint8_t*>(GetProcAddress(hBigSoup, "BigGetDesktopResolution"));
+        const uint8_t prefRes[15] = {
+            0x48, 0x89, 0x5C, 0x24, 0x08,
+            0x48, 0x89, 0x74, 0x24, 0x10,
+            0x57,
+            0x48, 0x83, 0xEC, 0x20
+        };
+        g_desktopResHookInstalled = InstallNonRipCodeHook(
+            pGetRes, prefRes, sizeof(prefRes), sizeof(prefRes),
+            reinterpret_cast<void*>(Hooked_BigGetDesktopResolution),
+            reinterpret_cast<void**>(&g_origBigGetDesktopResolution),
+            &g_pTrampBigGetDesktopRes);
     }
 
     TryInstallMediaHook();
@@ -2018,7 +2339,12 @@ void OnAppTickMainThread(void* pApp) {
 float GetActiveAspectOverride() {
     const auto* st = GetProjectedVideoState();
     if (!st || st->magic != bigscreen_projected_video::kMagic) return 0.0f;
-    return (st->aspectOverride > 0.1f && st->aspectOverride < 20.0f) ? st->aspectOverride : 0.0f;
+    if (st->aspectOverride > 0.1f && st->aspectOverride < 20.0f) return st->aspectOverride;
+    if (st->active && st->width > 0 && st->height > 0) {
+        const float asp = static_cast<float>(st->width) / static_cast<float>(st->height);
+        if (asp > 0.1f && asp < 20.0f) return asp;
+    }
+    return 0.0f;
 }
 
 Il2CppVec3 ComputeFittedScale(const Il2CppVec3& frame, float targetAspect) {

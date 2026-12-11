@@ -152,7 +152,19 @@ set_target_properties(BigscreenThirdPersonHost PROPERTIES
   MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
 )
 
-foreach(runtime_target BigscreenDesktopBridge BigscreenDesktopViewer BigscreenThirdPersonGpuExport BigscreenThirdPersonHost)
+add_executable(BigscreenMediaDiag
+  src/media_diag_main.cpp
+)
+target_include_directories(BigscreenMediaDiag PRIVATE "${FRIDA_CORE_DEVKIT_ROOT}" src)
+target_compile_features(BigscreenMediaDiag PRIVATE cxx_std_17)
+target_compile_definitions(BigscreenMediaDiag PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _AMD64_ _WIN64 UNICODE _UNICODE)
+target_link_libraries(BigscreenMediaDiag PRIVATE "${FRIDA_CORE_DEVKIT_ROOT}/frida-core.lib" setupapi)
+set_target_properties(BigscreenMediaDiag PROPERTIES
+  OUTPUT_NAME "BigscreenMediaDiag"
+  MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+)
+
+foreach(runtime_target BigscreenDesktopBridge BigscreenDesktopViewer BigscreenThirdPersonGpuExport BigscreenThirdPersonHost BigscreenMediaDiag)
   set_target_properties(${runtime_target} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/runtime"
     RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/runtime"
@@ -173,6 +185,7 @@ add_custom_target(stage_bundle_assets ALL
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/licenses/FRIDA-IL2CPP-BRIDGE-LICENSE.txt" "${CMAKE_BINARY_DIR}/runtime/FRIDA-IL2CPP-BRIDGE-LICENSE.txt"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/licenses/FRIDA-THIRD-PARTY-NOTICES.txt" "${CMAKE_BINARY_DIR}/runtime/FRIDA-THIRD-PARTY-NOTICES.txt"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/runtime_camera_probe/v24_gpu_only.js" "${CMAKE_BINARY_DIR}/runtime/third_person_agent.js"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/runtime_camera_probe/media_diag_agent.js" "${CMAKE_BINARY_DIR}/runtime/media_diag_agent.js"
 )
 
 add_executable(BigscreenFrameDump

@@ -40,6 +40,12 @@ if (Test-Path $CompiledAgent) {
     Write-Host "  [Agent] Staged v24_gpu_only.js as third_person_agent.js" -ForegroundColor Yellow
 }
 
+$DiagScript = Join-Path $RepoRoot "runtime_camera_probe/media_diag_agent.js"
+if (Test-Path $DiagScript) {
+    Copy-Item $DiagScript -Destination (Join-Path $RuntimeDir "media_diag_agent.js") -Force
+    Write-Host "  [Diag] Staged media_diag_agent.js" -ForegroundColor Green
+}
+
 # 3. Stage SteamVR driver manifest and settings
 $Manifest = Join-Path $RepoRoot "driver.vrdrivermanifest"
 $Settings = Join-Path $RepoRoot "resources/settings/default.vrsettings"
@@ -70,6 +76,7 @@ $BinaryNames = @(
     "BigscreenDesktopViewer.exe",
     "BigscreenThirdPersonHost.exe",
     "BigscreenThirdPersonGpuExport.dll",
+    "BigscreenMediaDiag.exe",
     "driver_bigscreen_desktop.dll",
     "openvr_api.dll"
 )

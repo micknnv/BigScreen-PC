@@ -5,6 +5,13 @@
 #include <dxgi1_2.h>
 #include <d2d1.h>
 #include <dwrite.h>
+#include <dwmapi.h>
+#include <roapi.h>
+#include <winstring.h>
+#include <windows.graphics.capture.h>
+#include <Windows.Graphics.Capture.Interop.h>
+#include <windows.graphics.directx.h>
+#include <windows.graphics.directx.direct3d11.interop.h>
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
 #include <audiopolicy.h>
@@ -41,6 +48,8 @@ namespace fs = std::filesystem;
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "runtimeobject.lib")
 
 namespace {
 
@@ -60,6 +69,7 @@ IDXGISwapChain* g_swap = nullptr;
 ID3D11RenderTargetView* g_rtv = nullptr;
 ID3D11VertexShader* g_vs = nullptr;
 ID3D11PixelShader* g_ps = nullptr;
+ID3D11PixelShader* g_psOpaque = nullptr;
 ID3D11PixelShader* g_psFlip = nullptr;
 ID3D11PixelShader* g_psMovie = nullptr;
 ID3D11PixelShader* g_psMovieFlip = nullptr;
@@ -395,6 +405,17 @@ int g_lastKnownCropX = 0;
 int g_lastKnownCropY = 0;
 int g_lastKnownCropW = 0;
 int g_lastKnownCropH = 0;
+int g_stableBarLeft = 0;
+int g_stableBarRight = 0;
+int g_stableBarTop = 0;
+int g_stableBarBottom = 0;
+int g_candBarLeft = 0;
+int g_candBarRight = 0;
+int g_candBarTop = 0;
+int g_candBarBottom = 0;
+int g_candBarFrames = 0;
+int g_lastCropSourceW = 0;
+int g_lastCropSourceH = 0;
 float g_lastAdjustedAspect = 0.0f;
 
 struct alignas(16) CbTheaterLayout {
@@ -422,6 +443,330 @@ uint32_t g_fallbackH = 0;
 uint64_t g_fallbackSeq = 0;
 DWORD g_lastInjectedBigscreenPid = 0;
 ULONGLONG g_lastInjectionCheck = 0;
+
+// GPU-accelerated Windows Graphics Capture (WGC) state & small bar-probe buffers
+namespace Wgc = ABI::Windows::Graphics::Capture;
+namespace Wgd = ABI::Windows::Graphics::DirectX;
+
+struct WgcCaptureSessionState {
+    Wgd::Direct3D11::IDirect3DDevice* d3dDevice = nullptr;
+    Wgc::IGraphicsCaptureItem* item = nullptr;
+    Wgc::IDirect3D11CaptureFramePool* framePool = nullptr;
+    Wgc::IGraphicsCaptureSession* session = nullptr;
+    ABI::Windows::Graphics::SizeInt32 poolSize{ 0, 0 };
+    HWND targetHwnd = nullptr;
+    HMONITOR targetMonitor = nullptr;
+    bool initialized = false;
+    bool failed = false;
+    bool gotFirstFrame = false;
+    ULONGLONG startMs = 0;
+};
+
+WgcCaptureSessionState g_wgc{};
+ID3D11Texture2D* g_rawCropTex = nullptr;
+ID3D11ShaderResourceView* g_rawCropSrv = nullptr;
+uint32_t g_rawCropW = 0;
+uint32_t g_rawCropH = 0;
+constexpr uint32_t kBarProbeW = 256;
+constexpr uint32_t kBarProbeH = 144;
+ID3D11Texture2D* g_barProbeTex = nullptr;
+ID3D11RenderTargetView* g_barProbeRtv = nullptr;
+ID3D11Texture2D* g_barProbeReadTex = nullptr;
+ULONGLONG g_lastBarProbeMs = 0;
+float g_lastSharedRenderOv = -1.0f;
+
+void StopWgcCapture() {
+    if (g_wgc.session) {
+        g_wgc.session->Release();
+        g_wgc.session = nullptr;
+    }
+    if (g_wgc.framePool) {
+        g_wgc.framePool->Release();
+        g_wgc.framePool = nullptr;
+    }
+    if (g_wgc.item) {
+        g_wgc.item->Release();
+        g_wgc.item = nullptr;
+    }
+    if (g_wgc.d3dDevice) {
+        g_wgc.d3dDevice->Release();
+        g_wgc.d3dDevice = nullptr;
+    }
+    g_wgc.poolSize = { 0, 0 };
+    g_wgc.targetHwnd = nullptr;
+    g_wgc.targetMonitor = nullptr;
+    g_wgc.initialized = false;
+    g_wgc.failed = false;
+    g_wgc.gotFirstFrame = false;
+    g_wgc.startMs = 0;
+}
+
+void ReleaseGpuBarProbeResources() {
+    if (g_barProbeReadTex) { g_barProbeReadTex->Release(); g_barProbeReadTex = nullptr; }
+    if (g_barProbeRtv) { g_barProbeRtv->Release(); g_barProbeRtv = nullptr; }
+    if (g_barProbeTex) { g_barProbeTex->Release(); g_barProbeTex = nullptr; }
+    if (g_rawCropSrv) { g_rawCropSrv->Release(); g_rawCropSrv = nullptr; }
+    if (g_rawCropTex) { g_rawCropTex->Release(); g_rawCropTex = nullptr; }
+    g_rawCropW = 0;
+    g_rawCropH = 0;
+    g_lastBarProbeMs = 0;
+}
+
+bool EnsureRawCropTexture(uint32_t w, uint32_t h) {
+    if (w == 0 || h == 0 || !g_device) return false;
+    if (g_rawCropTex && g_rawCropSrv && g_rawCropW == w && g_rawCropH == h) return true;
+    if (g_rawCropSrv) { g_rawCropSrv->Release(); g_rawCropSrv = nullptr; }
+    if (g_rawCropTex) { g_rawCropTex->Release(); g_rawCropTex = nullptr; }
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = w;
+    td.Height = h;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(g_device->CreateTexture2D(&td, nullptr, &g_rawCropTex)) || !g_rawCropTex) return false;
+    if (FAILED(g_device->CreateShaderResourceView(g_rawCropTex, nullptr, &g_rawCropSrv)) || !g_rawCropSrv) {
+        g_rawCropTex->Release(); g_rawCropTex = nullptr;
+        return false;
+    }
+    g_rawCropW = w;
+    g_rawCropH = h;
+    return true;
+}
+
+bool EnsureBarProbeResources() {
+    if (!g_device) return false;
+    if (g_barProbeTex && g_barProbeRtv && g_barProbeReadTex) return true;
+    ReleaseGpuBarProbeResources();
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = kBarProbeW;
+    td.Height = kBarProbeH;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    if (FAILED(g_device->CreateTexture2D(&td, nullptr, &g_barProbeTex)) || !g_barProbeTex) return false;
+    if (FAILED(g_device->CreateRenderTargetView(g_barProbeTex, nullptr, &g_barProbeRtv)) || !g_barProbeRtv) {
+        ReleaseGpuBarProbeResources();
+        return false;
+    }
+    td.BindFlags = 0;
+    td.Usage = D3D11_USAGE_STAGING;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(g_device->CreateTexture2D(&td, nullptr, &g_barProbeReadTex)) || !g_barProbeReadTex) {
+        ReleaseGpuBarProbeResources();
+        return false;
+    }
+    return true;
+}
+
+bool EnsureWgcStarted(HWND hwnd, HMONITOR monitor) {
+    if (!g_device) return false;
+    if (hwnd && g_wgc.targetHwnd == hwnd && (g_wgc.initialized || g_wgc.failed)) {
+        return g_wgc.initialized;
+    }
+    if (monitor && g_wgc.targetMonitor == monitor && (g_wgc.initialized || g_wgc.failed)) {
+        return g_wgc.initialized;
+    }
+
+    StopWgcCapture();
+    g_wgc.targetHwnd = hwnd;
+    g_wgc.targetMonitor = monitor;
+    g_wgc.startMs = GetTickCount64();
+
+    static bool s_roInitAttempted = false;
+    if (!s_roInitAttempted) {
+        s_roInitAttempted = true;
+        RoInitialize(RO_INIT_MULTITHREADED);
+    }
+
+    IDXGIDevice* dxgiDev = nullptr;
+    if (FAILED(g_device->QueryInterface(IID_PPV_ARGS(&dxgiDev))) || !dxgiDev) {
+        g_wgc.failed = true;
+        return false;
+    }
+
+    using PFNCreateD3D11Dev = HRESULT(WINAPI*)(IDXGIDevice*, IInspectable**);
+    static PFNCreateD3D11Dev pfnCreateD3DDev = reinterpret_cast<PFNCreateD3D11Dev>(
+        GetProcAddress(GetModuleHandleW(L"d3d11.dll"), "CreateDirect3D11DeviceFromDXGIDevice"));
+    IInspectable* inspDev = nullptr;
+    HRESULT hr = pfnCreateD3DDev ? pfnCreateD3DDev(dxgiDev, &inspDev) : E_FAIL;
+    dxgiDev->Release();
+    if (FAILED(hr) || !inspDev) {
+        g_wgc.failed = true;
+        return false;
+    }
+    hr = inspDev->QueryInterface(__uuidof(Wgd::Direct3D11::IDirect3DDevice),
+                                 reinterpret_cast<void**>(&g_wgc.d3dDevice));
+    inspDev->Release();
+    if (FAILED(hr) || !g_wgc.d3dDevice) {
+        g_wgc.failed = true;
+        return false;
+    }
+
+    const wchar_t* itemClassName = L"Windows.Graphics.Capture.GraphicsCaptureItem";
+    HSTRING hItemClass = nullptr;
+    HSTRING_HEADER hItemHeader{};
+    if (FAILED(WindowsCreateStringReference(itemClassName, static_cast<UINT32>(wcslen(itemClassName)),
+                                            &hItemHeader, &hItemClass))) {
+        StopWgcCapture();
+        g_wgc.failed = true;
+        return false;
+    }
+    IGraphicsCaptureItemInterop* interop = nullptr;
+    hr = RoGetActivationFactory(hItemClass, __uuidof(IGraphicsCaptureItemInterop),
+                                reinterpret_cast<void**>(&interop));
+    if (FAILED(hr) || !interop) {
+        StopWgcCapture();
+        g_wgc.failed = true;
+        return false;
+    }
+    if (hwnd) {
+        hr = interop->CreateForWindow(hwnd, __uuidof(Wgc::IGraphicsCaptureItem),
+                                      reinterpret_cast<void**>(&g_wgc.item));
+    } else if (monitor) {
+        hr = interop->CreateForMonitor(monitor, __uuidof(Wgc::IGraphicsCaptureItem),
+                                       reinterpret_cast<void**>(&g_wgc.item));
+    } else {
+        hr = E_INVALIDARG;
+    }
+    interop->Release();
+    if (FAILED(hr) || !g_wgc.item) {
+        StopWgcCapture();
+        g_wgc.failed = true;
+        return false;
+    }
+
+    if (FAILED(g_wgc.item->get_Size(&g_wgc.poolSize)) ||
+        g_wgc.poolSize.Width < 32 || g_wgc.poolSize.Height < 32) {
+        StopWgcCapture();
+        g_wgc.failed = true;
+        return false;
+    }
+
+    const wchar_t* poolClassName = L"Windows.Graphics.Capture.Direct3D11CaptureFramePool";
+    HSTRING hPoolClass = nullptr;
+    HSTRING_HEADER hPoolHeader{};
+    if (FAILED(WindowsCreateStringReference(poolClassName, static_cast<UINT32>(wcslen(poolClassName)),
+                                            &hPoolHeader, &hPoolClass))) {
+        StopWgcCapture();
+        g_wgc.failed = true;
+        return false;
+    }
+    Wgc::IDirect3D11CaptureFramePoolStatics2* poolStatics = nullptr;
+    hr = RoGetActivationFactory(hPoolClass, __uuidof(Wgc::IDirect3D11CaptureFramePoolStatics2),
+                                reinterpret_cast<void**>(&poolStatics));
+    if (FAILED(hr) || !poolStatics) {
+        StopWgcCapture();
+        g_wgc.failed = true;
+        return false;
+    }
+    hr = poolStatics->CreateFreeThreaded(
+        g_wgc.d3dDevice,
+        Wgd::DirectXPixelFormat_B8G8R8A8UIntNormalized,
+        2,
+        g_wgc.poolSize,
+        &g_wgc.framePool);
+    poolStatics->Release();
+    if (FAILED(hr) || !g_wgc.framePool) {
+        StopWgcCapture();
+        g_wgc.failed = true;
+        return false;
+    }
+
+    hr = g_wgc.framePool->CreateCaptureSession(g_wgc.item, &g_wgc.session);
+    if (FAILED(hr) || !g_wgc.session) {
+        StopWgcCapture();
+        g_wgc.failed = true;
+        return false;
+    }
+
+    Wgc::IGraphicsCaptureSession2* s2 = nullptr;
+    if (SUCCEEDED(g_wgc.session->QueryInterface(__uuidof(Wgc::IGraphicsCaptureSession2),
+                                                 reinterpret_cast<void**>(&s2))) && s2) {
+        s2->put_IsCursorCaptureEnabled(monitor ? TRUE : FALSE);
+        s2->Release();
+    }
+    Wgc::IGraphicsCaptureSession3* s3 = nullptr;
+    if (SUCCEEDED(g_wgc.session->QueryInterface(__uuidof(Wgc::IGraphicsCaptureSession3),
+                                                 reinterpret_cast<void**>(&s3))) && s3) {
+        s3->put_IsBorderRequired(FALSE);
+        s3->Release();
+    }
+
+    if (FAILED(g_wgc.session->StartCapture())) {
+        StopWgcCapture();
+        g_wgc.failed = true;
+        return false;
+    }
+
+    g_wgc.initialized = true;
+    Log("Initialized GPU Windows.Graphics.Capture (%s %dx%d)",
+        hwnd ? "window" : "monitor", g_wgc.poolSize.Width, g_wgc.poolSize.Height);
+    return true;
+}
+
+// Returns true if a fresh GPU frame was acquired, false if no new frame yet (outTex = nullptr)
+bool TryAcquireWgcFrame(ID3D11Texture2D** outTex, uint32_t& outW, uint32_t& outH) {
+    *outTex = nullptr;
+    outW = 0;
+    outH = 0;
+    if (!g_wgc.initialized || !g_wgc.framePool || !g_wgc.d3dDevice) return false;
+
+    Wgc::IDirect3D11CaptureFrame* latest = nullptr;
+    for (;;) {
+        Wgc::IDirect3D11CaptureFrame* next = nullptr;
+        HRESULT hr = g_wgc.framePool->TryGetNextFrame(&next);
+        if (FAILED(hr) || !next) break;
+        if (latest) latest->Release();
+        latest = next;
+    }
+    if (!latest) return false;
+
+    ABI::Windows::Graphics::SizeInt32 contentSize{ 0, 0 };
+    latest->get_ContentSize(&contentSize);
+    Wgd::Direct3D11::IDirect3DSurface* surf = nullptr;
+    HRESULT hr = latest->get_Surface(&surf);
+    if (SUCCEEDED(hr) && surf) {
+        Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess* access = nullptr;
+        if (SUCCEEDED(surf->QueryInterface(__uuidof(Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess),
+                                           reinterpret_cast<void**>(&access))) && access) {
+            ID3D11Texture2D* tex = nullptr;
+            if (SUCCEEDED(access->GetInterface(__uuidof(ID3D11Texture2D),
+                                               reinterpret_cast<void**>(&tex))) && tex) {
+                D3D11_TEXTURE2D_DESC td{};
+                tex->GetDesc(&td);
+                uint32_t cw = (contentSize.Width > 0) ? static_cast<uint32_t>(contentSize.Width) : td.Width;
+                uint32_t ch = (contentSize.Height > 0) ? static_cast<uint32_t>(contentSize.Height) : td.Height;
+                outW = (std::min)(td.Width, cw);
+                outH = (std::min)(td.Height, ch);
+                *outTex = tex;
+                g_wgc.gotFirstFrame = true;
+            }
+            access->Release();
+        }
+        surf->Release();
+    }
+    latest->Release();
+
+    if (contentSize.Width >= 32 && contentSize.Height >= 32 &&
+        (contentSize.Width != g_wgc.poolSize.Width || contentSize.Height != g_wgc.poolSize.Height)) {
+        if (SUCCEEDED(g_wgc.framePool->Recreate(
+                g_wgc.d3dDevice,
+                Wgd::DirectXPixelFormat_B8G8R8A8UIntNormalized,
+                2,
+                contentSize))) {
+            g_wgc.poolSize = contentSize;
+        }
+    }
+    return (*outTex != nullptr);
+}
 
 void EnsureProjectedFallbackIpc() {
     if (!g_fallbackMapping) {
@@ -562,10 +907,27 @@ bool EnsureSharedDesktopTexture(uint32_t w, uint32_t h) {
 }
 
 void RenderVideoToSharedDesktop() {
-    uint32_t deskW = static_cast<uint32_t>(GetSystemMetrics(SM_CXSCREEN));
-    uint32_t deskH = static_cast<uint32_t>(GetSystemMetrics(SM_CYSCREEN));
-    if (deskW == 0 || deskH == 0 || !g_context) return;
-    if (!EnsureSharedDesktopTexture(deskW, deskH)) return;
+    uint32_t canvasW = static_cast<uint32_t>(GetSystemMetrics(SM_CXSCREEN));
+    uint32_t canvasH = static_cast<uint32_t>(GetSystemMetrics(SM_CYSCREEN));
+    const bool hasProjectedSource =
+        (g_projectionMode != ProjectionMode::None && g_projectedSrv && g_projectedWidth > 0 && g_projectedHeight > 0);
+    if (hasProjectedSource) {
+        // Use the isolated movie/projected feed's own dimensions rather than padding onto the host ultrawide monitor.
+        float ov = GetSelectedAspectOverride();
+        if (ov > 0.0f) {
+            canvasH = (std::max)(64u, g_projectedHeight & ~1u);
+            canvasW = (std::max)(64u, static_cast<uint32_t>(std::lround(static_cast<float>(canvasH) * ov)) & ~1u);
+            if (canvasW > 3840u) {
+                canvasW = 3840u;
+                canvasH = (std::max)(64u, static_cast<uint32_t>(std::lround(static_cast<float>(canvasW) / ov)) & ~1u);
+            }
+        } else {
+            canvasW = g_projectedWidth;
+            canvasH = g_projectedHeight;
+        }
+    }
+    if (canvasW == 0 || canvasH == 0 || !g_context) return;
+    if (!EnsureSharedDesktopTexture(canvasW, canvasH)) return;
 
     ID3D11RenderTargetView* prevRtv = nullptr;
     ID3D11DepthStencilView* prevDsv = nullptr;
@@ -575,46 +937,31 @@ void RenderVideoToSharedDesktop() {
     g_context->RSGetViewports(&numVp, &prevVp);
 
     g_context->OMSetRenderTargets(1, &g_sharedDesktopRtv, nullptr);
-    const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-    g_context->ClearRenderTargetView(g_sharedDesktopRtv, black);
-
-    if (g_projectionMode != ProjectionMode::None && g_projectedSrv && g_projectedWidth > 0 && g_projectedHeight > 0) {
-        float ov = GetSelectedAspectOverride();
-        float videoAspect = (ov > 0.0f) ? ov : (static_cast<float>(g_projectedWidth) / static_cast<float>(g_projectedHeight));
-        float canvasAspect = static_cast<float>(deskW) / static_cast<float>(deskH);
-
-        float boxW = 0.0f, boxH = 0.0f, boxX = 0.0f, boxY = 0.0f;
-        if (canvasAspect > videoAspect) {
-            boxH = static_cast<float>(deskH);
-            boxW = boxH * videoAspect;
-            boxX = (static_cast<float>(deskW) - boxW) * 0.5f;
-            boxY = 0.0f;
-        } else {
-            boxW = static_cast<float>(deskW);
-            boxH = boxW / videoAspect;
-            boxX = 0.0f;
-            boxY = (static_cast<float>(deskH) - boxH) * 0.5f;
-        }
-
+    if (hasProjectedSource) {
+        // Draw full-bleed opaque frame without ClearRenderTargetView so concurrent BigSoup sampling never catches a black clear
         D3D11_VIEWPORT vp{};
-        vp.TopLeftX = boxX;
-        vp.TopLeftY = boxY;
-        vp.Width = boxW;
-        vp.Height = boxH;
+        vp.TopLeftX = 0.0f;
+        vp.TopLeftY = 0.0f;
+        vp.Width = static_cast<float>(canvasW);
+        vp.Height = static_cast<float>(canvasH);
         vp.MinDepth = 0.0f;
         vp.MaxDepth = 1.0f;
         g_context->RSSetViewports(1, &vp);
 
         g_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         g_context->VSSetShader(g_vs, nullptr, 0);
-        g_context->PSSetShader(g_ps, nullptr, 0);
+        g_context->PSSetShader(g_psOpaque ? g_psOpaque : g_ps, nullptr, 0);
         g_context->PSSetSamplers(0, 1, &g_sampler);
         g_context->PSSetShaderResources(0, 1, &g_projectedSrv);
         g_context->Draw(3, 0);
 
         ID3D11ShaderResourceView* nullSrv = nullptr;
         g_context->PSSetShaderResources(0, 1, &nullSrv);
+    } else {
+        const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        g_context->ClearRenderTargetView(g_sharedDesktopRtv, black);
     }
+    g_lastSharedRenderOv = hasProjectedSource ? GetSelectedAspectOverride() : -1.0f;
 
     g_context->Flush();
 
@@ -622,11 +969,11 @@ void RenderVideoToSharedDesktop() {
     if (g_projectedVideoState && g_projectedVideoState->needCpuFallback != 0 && g_sharedDesktopSrv) {
         EnsureProjectedFallbackIpc();
         if (g_fallbackView) {
-            uint32_t fbW = (std::min)(deskW, bigscreen_projected_video::kFallbackMaxWidth);
-            uint32_t fbH = static_cast<uint32_t>((static_cast<uint64_t>(fbW) * deskH) / (std::max)(1u, deskW));
+            uint32_t fbW = (std::min)(canvasW, bigscreen_projected_video::kFallbackMaxWidth);
+            uint32_t fbH = static_cast<uint32_t>((static_cast<uint64_t>(fbW) * canvasH) / (std::max)(1u, canvasW));
             if (fbH > bigscreen_projected_video::kFallbackMaxHeight) {
                 fbH = bigscreen_projected_video::kFallbackMaxHeight;
-                fbW = static_cast<uint32_t>((static_cast<uint64_t>(fbH) * deskW) / (std::max)(1u, deskH));
+                fbW = static_cast<uint32_t>((static_cast<uint64_t>(fbH) * canvasW) / (std::max)(1u, canvasH));
             }
             fbW = (std::max)(64u, fbW & ~1u);
             fbH = (std::max)(64u, fbH & ~1u);
@@ -702,7 +1049,7 @@ void RenderVideoToSharedDesktop() {
         g_projectionMode != ProjectionMode::None,
         true,
         reinterpret_cast<uint64_t>(g_sharedDesktopHandle),
-        deskW, deskH,
+        canvasW, canvasH,
         g_projectedWidth, g_projectedHeight
     );
 }
@@ -1194,6 +1541,9 @@ void ReleaseProjectedAppResources() {
     if (g_projectedHwnd && IsWindow(g_projectedHwnd) && g_appIsHidden) {
         RestoreAppWindow(g_projectedHwnd);
     }
+    StopWgcCapture();
+    ReleaseGpuBarProbeResources();
+    g_lastSharedRenderOv = -1.0f;
     ClearSharedDesktopToBlack();
     if (g_projectedSrv) { g_projectedSrv->Release(); g_projectedSrv = nullptr; }
     if (g_projectedTexture) { g_projectedTexture->Release(); g_projectedTexture = nullptr; }
@@ -1217,6 +1567,17 @@ void ReleaseProjectedAppResources() {
     g_lastKnownCropY = 0;
     g_lastKnownCropW = 0;
     g_lastKnownCropH = 0;
+    g_stableBarLeft = 0;
+    g_stableBarRight = 0;
+    g_stableBarTop = 0;
+    g_stableBarBottom = 0;
+    g_candBarLeft = 0;
+    g_candBarRight = 0;
+    g_candBarTop = 0;
+    g_candBarBottom = 0;
+    g_candBarFrames = 0;
+    g_lastCropSourceW = 0;
+    g_lastCropSourceH = 0;
     g_lastAdjustedAspect = 0.0f;
     g_appIsHidden = false;
     g_stereoMode = StereoSplitMode::Normal2D;
@@ -1328,6 +1689,235 @@ HWND FindVideoChildWindow(HWND parent) {
 bool ResolveWindowAppIdentity(HWND hwnd, DWORD& outPid, std::wstring& outExeName);
 HWND FindBestWindowForProjectedApp(DWORD targetPid, const std::wstring& targetExeName);
 
+void TrimBlackBarsFromBgraBuffer(const uint32_t* bits, int bufW, int bufH, int stridePixels,
+                                 int baseX, int baseY, int baseW, int baseH,
+                                 int& outBarL, int& outBarR, int& outBarT, int& outBarB) {
+    if (!bits || bufW <= 0 || bufH <= 0 || stridePixels <= 0) return;
+
+    auto pixelMaxChannel = [&](int px, int py) -> int {
+        const uint32_t c = bits[py * stridePixels + px];
+        const int r = static_cast<int>((c >> 16) & 0xFF);
+        const int g = static_cast<int>((c >> 8) & 0xFF);
+        const int b = static_cast<int>(c & 0xFF);
+        return (std::max)(r, (std::max)(g, b));
+    };
+
+    constexpr int kBlackThresh = 18;
+    bool hasInteriorContent = false;
+    for (int sy = 0; sy < 12 && !hasInteriorContent; ++sy) {
+        const int py = baseY + baseH / 6 + (baseH * 2 * sy) / (3 * 11);
+        for (int sx = 0; sx < 12; ++sx) {
+            const int px = baseX + baseW / 6 + (baseW * 2 * sx) / (3 * 11);
+            if (pixelMaxChannel(px, py) > kBlackThresh + 8) {
+                hasInteriorContent = true;
+                break;
+            }
+        }
+    }
+
+    if (hasInteriorContent) {
+        auto isColBlack = [&](int localX) -> bool {
+            const int px = baseX + localX;
+            for (int i = 0; i < 16; ++i) {
+                const int py = baseY + baseH / 8 + (baseH * 3 * i) / (4 * 15);
+                if (pixelMaxChannel(px, py) > kBlackThresh) return false;
+            }
+            return true;
+        };
+        auto isRowBlack = [&](int localY) -> bool {
+            const int py = baseY + localY;
+            for (int i = 0; i < 16; ++i) {
+                const int px = baseX + baseW / 8 + (baseW * 3 * i) / (4 * 15);
+                if (pixelMaxChannel(px, py) > kBlackThresh) return false;
+            }
+            return true;
+        };
+
+        const int maxTrimX = (baseW * 45) / 100;
+        const int maxTrimY = (baseH * 45) / 100;
+
+        int barL = 0;
+        while (barL < maxTrimX && isColBlack(barL)) ++barL;
+        int barR = 0;
+        while (barR < maxTrimX && isColBlack(baseW - 1 - barR)) ++barR;
+        int barT = 0;
+        while (barT < maxTrimY && isRowBlack(barT)) ++barT;
+        int barB = 0;
+        while (barB < maxTrimY && isRowBlack(baseH - 1 - barB)) ++barB;
+
+        const float scaleX = static_cast<float>(g_lastCropSourceW) / static_cast<float>((std::max)(1, baseW));
+        const float scaleY = static_cast<float>(g_lastCropSourceH) / static_cast<float>((std::max)(1, baseH));
+        const int fullL = static_cast<int>(std::lround(barL * scaleX));
+        const int fullR = static_cast<int>(std::lround(barR * scaleX));
+        const int fullT = static_cast<int>(std::lround(barT * scaleY));
+        const int fullB = static_cast<int>(std::lround(barB * scaleY));
+
+        const int expandTolX = (std::max)(8, g_lastCropSourceW / 64);
+        const int expandTolY = (std::max)(8, g_lastCropSourceH / 64);
+        if (fullL + expandTolX < g_stableBarLeft || fullR + expandTolX < g_stableBarRight) {
+            const int newX = (std::min)(fullL, fullR) & ~1;
+            g_stableBarLeft = (newX <= 6) ? 0 : newX;
+            g_stableBarRight = g_stableBarLeft;
+            g_candBarFrames = 0;
+        }
+        if (fullT + expandTolY < g_stableBarTop || fullB + expandTolY < g_stableBarBottom) {
+            const int newY = (std::min)(fullT, fullB) & ~1;
+            g_stableBarTop = (newY <= 6) ? 0 : newY;
+            g_stableBarBottom = g_stableBarTop;
+            g_candBarFrames = 0;
+        }
+
+        const int tolX = (std::max)(16, g_lastCropSourceW / 35);
+        const int tolY = (std::max)(16, g_lastCropSourceH / 35);
+        int targetL = g_stableBarLeft, targetR = g_stableBarRight;
+        if (std::abs(fullL - fullR) <= tolX) {
+            const int symX = ((std::min)(fullL, fullR)) & ~1;
+            if (symX > 8 && g_lastCropSourceW - 2 * symX >= (std::max)(128, g_lastCropSourceW / 4)) {
+                targetL = symX;
+                targetR = symX;
+            } else if (symX <= 6) {
+                targetL = 0;
+                targetR = 0;
+            }
+        }
+        int targetT = g_stableBarTop, targetB = g_stableBarBottom;
+        if (std::abs(fullT - fullB) <= tolY) {
+            const int symY = ((std::min)(fullT, fullB)) & ~1;
+            if (symY > 8 && g_lastCropSourceH - 2 * symY >= (std::max)(96, g_lastCropSourceH / 4)) {
+                targetT = symY;
+                targetB = symY;
+            } else if (symY <= 6) {
+                targetT = 0;
+                targetB = 0;
+            }
+        }
+
+        if (targetL != g_stableBarLeft || targetR != g_stableBarRight ||
+            targetT != g_stableBarTop || targetB != g_stableBarBottom) {
+            if (g_candBarFrames > 0 &&
+                std::abs(targetL - g_candBarLeft) <= 12 &&
+                std::abs(targetR - g_candBarRight) <= 12 &&
+                std::abs(targetT - g_candBarTop) <= 12 &&
+                std::abs(targetB - g_candBarBottom) <= 12) {
+                ++g_candBarFrames;
+                if (g_candBarFrames >= 3) {
+                    g_stableBarLeft = targetL;
+                    g_stableBarRight = targetR;
+                    g_stableBarTop = targetT;
+                    g_stableBarBottom = targetB;
+                    g_candBarFrames = 0;
+                }
+            } else {
+                g_candBarLeft = targetL;
+                g_candBarRight = targetR;
+                g_candBarTop = targetT;
+                g_candBarBottom = targetB;
+                g_candBarFrames = 1;
+            }
+        } else {
+            g_candBarFrames = 0;
+        }
+    }
+
+    outBarL = g_stableBarLeft;
+    outBarR = g_stableBarRight;
+    outBarT = g_stableBarTop;
+    outBarB = g_stableBarBottom;
+}
+
+void TrimBlackBarsFromAppCrop(int& cropX, int& cropY, int& cropW, int& cropH) {
+    if (!g_fullWinBitmapBits || g_fullWinWidth == 0 || g_fullWinHeight == 0) return;
+    if (cropW < 160 || cropH < 120) return;
+
+    if (cropW != g_lastCropSourceW || cropH != g_lastCropSourceH) {
+        g_lastCropSourceW = cropW;
+        g_lastCropSourceH = cropH;
+        g_stableBarLeft = g_stableBarRight = g_stableBarTop = g_stableBarBottom = 0;
+        g_candBarFrames = 0;
+    }
+
+    int barL = 0, barR = 0, barT = 0, barB = 0;
+    TrimBlackBarsFromBgraBuffer(
+        static_cast<const uint32_t*>(g_fullWinBitmapBits),
+        static_cast<int>(g_fullWinWidth),
+        static_cast<int>(g_fullWinHeight),
+        static_cast<int>(g_fullWinWidth),
+        cropX, cropY, cropW, cropH,
+        barL, barR, barT, barB);
+
+    if (cropW - (barL + barR) >= 64 && cropH - (barT + barB) >= 64) {
+        cropX += barL;
+        cropY += barT;
+        cropW = (cropW - (barL + barR)) & ~1;
+        cropH = (cropH - (barT + barB)) & ~1;
+    }
+}
+
+void UpdateGpuBarProbeAndApplyTrim(int& cropW, int& cropH, int& trimOffsetX, int& trimOffsetY) {
+    trimOffsetX = 0;
+    trimOffsetY = 0;
+    if (cropW < 160 || cropH < 120 || !g_context || !g_rawCropSrv) return;
+
+    if (cropW != g_lastCropSourceW || cropH != g_lastCropSourceH) {
+        g_lastCropSourceW = cropW;
+        g_lastCropSourceH = cropH;
+        g_stableBarLeft = g_stableBarRight = g_stableBarTop = g_stableBarBottom = 0;
+        g_candBarFrames = 0;
+        g_lastBarProbeMs = 0;
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    if (now - g_lastBarProbeMs >= 200 && EnsureBarProbeResources()) {
+        g_lastBarProbeMs = now;
+
+        ID3D11RenderTargetView* prevRtv = nullptr;
+        ID3D11DepthStencilView* prevDsv = nullptr;
+        g_context->OMGetRenderTargets(1, &prevRtv, &prevDsv);
+        UINT numVp = 1;
+        D3D11_VIEWPORT prevVp{};
+        g_context->RSGetViewports(&numVp, &prevVp);
+
+        D3D11_VIEWPORT pvp{ 0.0f, 0.0f, static_cast<float>(kBarProbeW), static_cast<float>(kBarProbeH), 0.0f, 1.0f };
+        g_context->OMSetRenderTargets(1, &g_barProbeRtv, nullptr);
+        g_context->RSSetViewports(1, &pvp);
+        g_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        g_context->VSSetShader(g_vs, nullptr, 0);
+        g_context->PSSetShader(g_psOpaque ? g_psOpaque : g_ps, nullptr, 0);
+        g_context->PSSetSamplers(0, 1, &g_sampler);
+        g_context->PSSetShaderResources(0, 1, &g_rawCropSrv);
+        g_context->Draw(3, 0);
+        ID3D11ShaderResourceView* nullSrv = nullptr;
+        g_context->PSSetShaderResources(0, 1, &nullSrv);
+
+        g_context->OMSetRenderTargets(1, &prevRtv, prevDsv);
+        if (prevRtv) prevRtv->Release();
+        if (prevDsv) prevDsv->Release();
+        if (numVp > 0) g_context->RSSetViewports(1, &prevVp);
+
+        g_context->CopyResource(g_barProbeReadTex, g_barProbeTex);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(g_context->Map(g_barProbeReadTex, 0, D3D11_MAP_READ, 0, &mapped))) {
+            int barL = 0, barR = 0, barT = 0, barB = 0;
+            TrimBlackBarsFromBgraBuffer(
+                static_cast<const uint32_t*>(mapped.pData),
+                static_cast<int>(kBarProbeW),
+                static_cast<int>(kBarProbeH),
+                static_cast<int>(mapped.RowPitch / 4u),
+                0, 0, static_cast<int>(kBarProbeW), static_cast<int>(kBarProbeH),
+                barL, barR, barT, barB);
+            g_context->Unmap(g_barProbeReadTex, 0);
+        }
+    }
+
+    if (cropW - (g_stableBarLeft + g_stableBarRight) >= 64 &&
+        cropH - (g_stableBarTop + g_stableBarBottom) >= 64) {
+        trimOffsetX = g_stableBarLeft;
+        trimOffsetY = g_stableBarTop;
+        cropW = (cropW - (g_stableBarLeft + g_stableBarRight)) & ~1;
+        cropH = (cropH - (g_stableBarTop + g_stableBarBottom)) & ~1;
+    }
+}
+
 bool CaptureProjectedWindowFrame() {
     bool needsRebind = (!g_projectedHwnd || !IsWindow(g_projectedHwnd) ||
                         (!IsWindowVisible(g_projectedHwnd) && !IsIconic(g_projectedHwnd)));
@@ -1343,6 +1933,7 @@ bool CaptureProjectedWindowFrame() {
             }
             g_appIsHidden = false;
             g_appWindowLostSinceMs = 0;
+            StopWgcCapture();
             CloakAppWindow(g_projectedHwnd);
             Log("Rebound Project App stream to updated window for %ls", g_projectedExeName.c_str());
         } else {
@@ -1366,6 +1957,87 @@ bool CaptureProjectedWindowFrame() {
     }
 
     const bool isIconic = IsIconic(g_projectedHwnd) != FALSE;
+    if (isIconic) {
+        WINDOWPLACEMENT wp{ sizeof(wp) };
+        GetWindowPlacement(g_projectedHwnd, &wp);
+        ShowWindow(g_projectedHwnd, SW_SHOWNOACTIVATE);
+    }
+
+    // Fast GPU path: Windows.Graphics.Capture (non-blocking, zero CPU readback)
+    if (EnsureWgcStarted(g_projectedHwnd, nullptr)) {
+        ID3D11Texture2D* frameTex = nullptr;
+        uint32_t texW = 0, texH = 0;
+        if (TryAcquireWgcFrame(&frameTex, texW, texH) && frameTex && texW >= 32 && texH >= 32) {
+            RECT winRect{};
+            if (FAILED(DwmGetWindowAttribute(g_projectedHwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &winRect, sizeof(winRect))) ||
+                winRect.right <= winRect.left) {
+                GetWindowRect(g_projectedHwnd, &winRect);
+            }
+            RECT targetRect{};
+            HWND childVid = FindVideoChildWindow(g_projectedHwnd);
+            if (childVid && IsWindow(childVid) && IsWindowVisible(childVid)) {
+                GetWindowRect(childVid, &targetRect);
+            } else {
+                POINT pt{ 0, 0 };
+                ClientToScreen(g_projectedHwnd, &pt);
+                RECT cr{};
+                GetClientRect(g_projectedHwnd, &cr);
+                targetRect = { pt.x, pt.y, pt.x + cr.right, pt.y + cr.bottom };
+            }
+
+            int cropX = targetRect.left - winRect.left;
+            int cropY = targetRect.top - winRect.top;
+            int cropW = targetRect.right - targetRect.left;
+            int cropH = targetRect.bottom - targetRect.top;
+
+            if (cropX < 0) { cropW += cropX; cropX = 0; }
+            if (cropY < 0) { cropH += cropY; cropY = 0; }
+            if (cropX + cropW > static_cast<int>(texW)) cropW = static_cast<int>(texW) - cropX;
+            if (cropY + cropH > static_cast<int>(texH)) cropH = static_cast<int>(texH) - cropY;
+
+            if (cropW >= 32 && cropH >= 32 && EnsureRawCropTexture(static_cast<uint32_t>(cropW), static_cast<uint32_t>(cropH))) {
+                D3D11_BOX rawBox{
+                    static_cast<UINT>(cropX), static_cast<UINT>(cropY), 0,
+                    static_cast<UINT>(cropX + cropW), static_cast<UINT>(cropY + cropH), 1
+                };
+                g_context->CopySubresourceRegion(g_rawCropTex, 0, 0, 0, 0, frameTex, 0, &rawBox);
+                frameTex->Release();
+
+                int trimW = cropW, trimH = cropH, trimOffX = 0, trimOffY = 0;
+                UpdateGpuBarProbeAndApplyTrim(trimW, trimH, trimOffX, trimOffY);
+                if (trimW >= 32 && trimH >= 32 && EnsureProjectedTexture(static_cast<uint32_t>(trimW), static_cast<uint32_t>(trimH))) {
+                    D3D11_BOX trimBox{
+                        static_cast<UINT>(trimOffX), static_cast<UINT>(trimOffY), 0,
+                        static_cast<UINT>(trimOffX + trimW), static_cast<UINT>(trimOffY + trimH), 1
+                    };
+                    g_context->CopySubresourceRegion(g_projectedTexture, 0, 0, 0, 0, g_rawCropTex, 0, &trimBox);
+                    RenderVideoToSharedDesktop();
+
+                    if (g_movieOnly) {
+                        float aspect = ComputeMovieDisplayAspect(static_cast<uint32_t>(trimW), static_cast<uint32_t>(trimH));
+                        if (std::abs(aspect - g_lastAdjustedAspect) > 0.02f) {
+                            g_lastAdjustedAspect = aspect;
+                            AdjustWindowToVideoAspect(g_hwnd, aspect);
+                        }
+                    }
+                    return true;
+                }
+            } else {
+                frameTex->Release();
+            }
+        } else {
+            if (g_wgc.gotFirstFrame && g_projectedTexture) {
+                if (std::abs(GetSelectedAspectOverride() - g_lastSharedRenderOv) > 0.001f) {
+                    RenderVideoToSharedDesktop();
+                }
+                return true;
+            }
+            if (GetTickCount64() - g_wgc.startMs < 500) {
+                return false;
+            }
+        }
+    }
+
     RECT winRect{};
     if (isIconic) {
         WINDOWPLACEMENT wp{ sizeof(wp) };
@@ -1445,6 +2117,8 @@ bool CaptureProjectedWindowFrame() {
     }
 
     if (cropW < 32 || cropH < 32) return false;
+
+    TrimBlackBarsFromAppCrop(cropX, cropY, cropW, cropH);
 
     if (!EnsureProjectedTexture(static_cast<uint32_t>(cropW), static_cast<uint32_t>(cropH))) return false;
 
@@ -2857,6 +3531,33 @@ bool CaptureProjectedMonitorFrame() {
     if (wLong <= 32 || hLong <= 32) return false;
     const uint32_t w = static_cast<uint32_t>(wLong);
     const uint32_t h = static_cast<uint32_t>(hLong);
+
+    // Fast GPU path: Windows.Graphics.Capture for selected/virtual monitor (60fps GPU-to-GPU)
+    HMONITOR hMon = MonitorFromRect(&g_projectedMonitorRect, MONITOR_DEFAULTTONEAREST);
+    if (hMon && EnsureWgcStarted(nullptr, hMon)) {
+        ID3D11Texture2D* frameTex = nullptr;
+        uint32_t texW = 0, texH = 0;
+        if (TryAcquireWgcFrame(&frameTex, texW, texH) && frameTex && texW >= 32 && texH >= 32) {
+            if (EnsureProjectedTexture(texW, texH)) {
+                D3D11_BOX srcBox{ 0, 0, 0, texW, texH, 1 };
+                g_context->CopySubresourceRegion(g_projectedTexture, 0, 0, 0, 0, frameTex, 0, &srcBox);
+                frameTex->Release();
+                RenderVideoToSharedDesktop();
+                return true;
+            }
+            frameTex->Release();
+        } else {
+            if (g_wgc.gotFirstFrame && g_projectedTexture) {
+                if (std::abs(GetSelectedAspectOverride() - g_lastSharedRenderOv) > 0.001f) {
+                    RenderVideoToSharedDesktop();
+                }
+                return true;
+            }
+            if (GetTickCount64() - g_wgc.startMs < 500) {
+                return false;
+            }
+        }
+    }
 
     if (!EnsureFullWinBuffers(w, h)) return false;
     HDC hdcScreen = GetDC(nullptr);
@@ -4834,6 +5535,7 @@ void ReleaseAll() {
     if (g_psTheaterComposite) g_psTheaterComposite->Release();
     if (g_psTheaterCompositeFlip) g_psTheaterCompositeFlip->Release();
     if (g_ps) g_ps->Release();
+    if (g_psOpaque) g_psOpaque->Release();
     if (g_psFlip) g_psFlip->Release();
     if (g_psMovie) g_psMovie->Release();
     if (g_psMovieFlip) g_psMovieFlip->Release();
@@ -4854,6 +5556,7 @@ void ReleaseAll() {
     g_psTheaterComposite = nullptr;
     g_psTheaterCompositeFlip = nullptr;
     g_ps = nullptr;
+    g_psOpaque = nullptr;
     g_psFlip = nullptr;
     g_psMovie = nullptr;
     g_psMovieFlip = nullptr;
@@ -5126,6 +5829,9 @@ bool InitD3D() {
     const char* pixelCode =
         "Texture2D t:register(t0);SamplerState s:register(s0);"
         "float4 main(float4 p:SV_Position,float2 uv:TEXCOORD0):SV_Target{return t.Sample(s,uv);}";
+    const char* pixelOpaqueCode =
+        "Texture2D t:register(t0);SamplerState s:register(s0);"
+        "float4 main(float4 p:SV_Position,float2 uv:TEXCOORD0):SV_Target{return float4(t.Sample(s,uv).rgb,1.0);}";
     const char* pixelFlipCode =
         "Texture2D t:register(t0);SamplerState s:register(s0);"
         "float4 main(float4 p:SV_Position,float2 uv:TEXCOORD0):SV_Target{return t.Sample(s,float2(uv.x,1.0-uv.y));}";
@@ -5186,6 +5892,11 @@ bool InitD3D() {
     hr = D3DCompile(pixelCode, std::strlen(pixelCode), nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &blob, &errors);
     if (FAILED(hr)) { if (errors) errors->Release(); return false; }
     hr = g_device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &g_ps);
+    blob->Release();
+    if (FAILED(hr)) return false;
+    hr = D3DCompile(pixelOpaqueCode, std::strlen(pixelOpaqueCode), nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &blob, &errors);
+    if (FAILED(hr)) { if (errors) errors->Release(); return false; }
+    hr = g_device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &g_psOpaque);
     blob->Release();
     if (FAILED(hr)) return false;
     hr = D3DCompile(pixelFlipCode, std::strlen(pixelFlipCode), nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &blob, &errors);
